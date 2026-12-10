@@ -1,0 +1,8 @@
+{
+  "name": "MeetMind",
+  "description": "Turning Meetings into Actionable Workflows — AI-powered meeting intelligence, task extraction, Gmail recaps, and Google Calendar automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
