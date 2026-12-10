@@ -9,7 +9,7 @@ interface SettingsPageProps {
   googleConnectedEmail: string | null;
   aiEngines: AiEngineStatus;
   onUserUpdated: (user: User) => void;
-  onConnectGoogle: () => Promise<void>;
+  onConnectGoogle: (forceConsent?: boolean) => Promise<void>;
   onDisconnectGoogle: () => Promise<void>;
   onLogout: () => void;
 }

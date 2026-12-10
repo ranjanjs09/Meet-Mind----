@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Mail,
+  Plus,
   Send,
   Sparkles,
 } from 'lucide-react';
@@ -15,24 +16,31 @@ import type { EmailRecapLog, Meeting } from '../types';
 interface EmailRecapsPageProps {
   meetings: Meeting[];
   initialMeetingId?: number | null;
+  userEmail: string;
   googleConnectedEmail: string | null;
-  onConnectGoogle: () => Promise<void>;
+  hasGmailPermission: boolean;
+  onConnectGoogle: (forceConsent?: boolean) => Promise<void>;
   onGoogleTokenExpired: () => void;
   onOpenReview: (meeting: Meeting) => void;
 }
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
   meetings,
   initialMeetingId,
+  userEmail,
   googleConnectedEmail,
+  hasGmailPermission,
   onConnectGoogle,
   onGoogleTokenExpired,
   onOpenReview,
 }) => {
   const [selectedMeetingId, setSelectedMeetingId] = useState<number | ''>(
-    initialMeetingId || meetings[0]?.id || ''
+    initialMeetingId || meetings.find((m) => m.reviewed_approved)?.id || meetings[0]?.id || ''
   );
-  const [recipientsInput, setRecipientsInput] = useState('');
+  const [recipientsInput, setRecipientsInput] = useState(userEmail || '');
+  const didPrefillRecipient = useRef(Boolean(userEmail));
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -66,6 +74,21 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
     }
   }, [initialMeetingId]);
 
+  // Auto-select the first approved meeting (or first meeting) once meetings finish loading
+  useEffect(() => {
+    if (!selectedMeetingId && meetings.length > 0) {
+      const firstApproved = meetings.find((m) => m.reviewed_approved);
+      setSelectedMeetingId(firstApproved ? firstApproved.id : meetings[0].id);
+    }
+  }, [meetings, selectedMeetingId]);
+
+  useEffect(() => {
+    if (!didPrefillRecipient.current && userEmail && !recipientsInput.trim()) {
+      setRecipientsInput(userEmail);
+      didPrefillRecipient.current = true;
+    }
+  }, [userEmail, recipientsInput]);
+
   useEffect(() => {
     if (!selectedMeetingId) return;
     const generatePreview = async () => {
@@ -89,10 +112,36 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
     generatePreview();
   }, [selectedMeetingId]);
 
-  const parsedRecipients = recipientsInput
-    .split(',')
-    .map((r) => r.trim())
-    .filter(Boolean);
+  const parsedRecipients = Array.from(
+    new Set(
+      recipientsInput
+        .split(/[,;\n]+/)
+        .map((r) => r.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const hasUserEmailInRecipients =
+    Boolean(userEmail) &&
+    parsedRecipients.some((r) => r.toLowerCase() === userEmail.trim().toLowerCase());
+
+  const handleAddOwnEmail = () => {
+    if (!userEmail) return;
+    if (hasUserEmailInRecipients) return;
+    setRecipientsInput((prev) => (prev.trim() ? `${prev.trim()}, ${userEmail}` : userEmail));
+  };
+
+  const handleConnectWithConsent = async () => {
+    setConnectingGoogle(true);
+    setError(null);
+    try {
+      await onConnectGoogle(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not connect Google Workspace.');
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
 
   const handleRequestSend = (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,11 +158,28 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
     }
     if (!googleConnectedEmail || !getGoogleAccessToken()) {
       onGoogleTokenExpired();
-      setError('Connect your Google Workspace account using "Sign in with Google" to authorize Gmail sending.');
+      setError(
+        'Connect your Google Workspace account using "Sign in with Google" to authorize Gmail sending.'
+      );
+      return;
+    }
+    if (!hasGmailPermission) {
+      setError(
+        'Your Google login does not have Gmail send permission yet. Click "Grant Gmail Send Permission" below and approve the Gmail permission checkbox.'
+      );
       return;
     }
     if (parsedRecipients.length === 0) {
       setError('Enter at least one recipient email address.');
+      return;
+    }
+    const invalidEmails = parsedRecipients.filter((email) => !EMAIL_PATTERN.test(email));
+    if (invalidEmails.length > 0) {
+      setError(`Invalid email address: ${invalidEmails.join(', ')}`);
+      return;
+    }
+    if (!subject.trim() || !body.trim()) {
+      setError('Email subject and body cannot be empty.');
       return;
     }
     setConfirmOpen(true);
@@ -124,7 +190,7 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
     if (!getGoogleAccessToken()) {
       setConfirmOpen(false);
       onGoogleTokenExpired();
-      setError('Your Gmail session expired. Please click "Sign in with Google" above and try again.');
+      setError('Your Gmail session expired. Please click "Sign in with Google" and try again.');
       return;
     }
     setSending(true);
@@ -153,10 +219,11 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
     } catch (err) {
       setConfirmOpen(false);
       const msg = err instanceof Error ? err.message : 'Failed to send email via Gmail.';
-      if (/google workspace|gmail api|token|auth/i.test(msg)) {
+      if (/session expired|reconnect gmail|invalid_token|401/i.test(msg)) {
         onGoogleTokenExpired();
       }
       setError(msg);
+      await loadHistory();
     } finally {
       setSending(false);
     }
@@ -173,28 +240,28 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
         </div>
 
         <div className="shrink-0">
-          {googleConnectedEmail ? (
+          {googleConnectedEmail && hasGmailPermission ? (
             <div className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-800">
               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
               <span>Gmail Connected ({googleConnectedEmail})</span>
             </div>
+          ) : googleConnectedEmail && !hasGmailPermission ? (
+            <button
+              type="button"
+              disabled={connectingGoogle}
+              onClick={handleConnectWithConsent}
+              className="inline-flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-600" />
+              <span>
+                {connectingGoogle ? 'Connecting...' : 'Grant Gmail Send Permission'}
+              </span>
+            </button>
           ) : (
             <GoogleSignInButton
               disabled={connectingGoogle}
               label={connectingGoogle ? 'Connecting...' : 'Sign in with Google'}
-              onClick={async () => {
-                setConnectingGoogle(true);
-                setError(null);
-                try {
-                  await onConnectGoogle();
-                } catch (err) {
-                  setError(
-                    err instanceof Error ? err.message : 'Could not connect Google Workspace.'
-                  );
-                } finally {
-                  setConnectingGoogle(false);
-                }
-              }}
+              onClick={handleConnectWithConsent}
             />
           )}
         </div>
@@ -225,7 +292,9 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
             </label>
             <select
               value={selectedMeetingId}
-              onChange={(e) => setSelectedMeetingId(Number(e.target.value))}
+              onChange={(e) =>
+                setSelectedMeetingId(e.target.value ? Number(e.target.value) : '')
+              }
               className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
               <option value="">-- Choose a meeting --</option>
@@ -238,14 +307,26 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1.5">
-              Recipients (comma-separated emails) *
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="block text-sm font-medium text-slate-700">
+                Recipients (comma-separated emails) *
+              </label>
+              {userEmail && !hasUserEmailInRecipients && (
+                <button
+                  type="button"
+                  onClick={handleAddOwnEmail}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Add my email</span>
+                </button>
+              )}
+            </div>
             <input
               type="text"
               value={recipientsInput}
               onChange={(e) => setRecipientsInput(e.target.value)}
-              placeholder="rahul@company.com, priya@company.com"
+              placeholder={userEmail || 'rahul@company.com, priya@company.com'}
               className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
             />
           </div>
@@ -297,7 +378,7 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
           />
         </div>
 
-        {!googleConnectedEmail && (
+        {!googleConnectedEmail ? (
           <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <p className="text-xs text-indigo-900">
               Authorize Gmail access for this session to send recap emails directly from your Google account.
@@ -306,21 +387,39 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
               <GoogleSignInButton
                 disabled={connectingGoogle}
                 label={connectingGoogle ? 'Connecting...' : 'Sign in with Google'}
-                onClick={async () => {
-                  setConnectingGoogle(true);
-                  setError(null);
-                  try {
-                    await onConnectGoogle();
-                  } catch (err) {
-                    setError(
-                      err instanceof Error ? err.message : 'Could not connect Google Workspace.'
-                    );
-                  } finally {
-                    setConnectingGoogle(false);
-                  }
-                }}
+                onClick={handleConnectWithConsent}
               />
             </div>
+          </div>
+        ) : !hasGmailPermission ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-900">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                Your Google session ({googleConnectedEmail}) is missing the Gmail send permission. Reconnect and approve the Gmail permission checkbox so emails can be delivered.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={connectingGoogle}
+              onClick={handleConnectWithConsent}
+              className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700 whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              {connectingGoogle ? 'Connecting...' : 'Grant Gmail Send Permission'}
+            </button>
+          </div>
+        ) : null}
+
+        {error && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+            {error}
+          </div>
+        )}
+
+        {success && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+            <span>{success}</span>
           </div>
         )}
 
@@ -358,6 +457,9 @@ export const EmailRecapsPage: React.FC<EmailRecapsPageProps> = ({
                   <p className="mt-0.5 text-xs text-slate-500 truncate">
                     To: {item.recipients.join(', ')} · {item.sent_at}
                   </p>
+                  {item.status === 'failed' && item.error_message && (
+                    <p className="mt-1 text-xs text-red-600">{item.error_message}</p>
+                  )}
                 </div>
                 <span
                   className={`rounded-md px-2 py-0.5 text-xs font-medium shrink-0 ${

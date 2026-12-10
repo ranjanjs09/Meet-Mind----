@@ -52,6 +52,8 @@ db.exec(`
     discussions_json TEXT NOT NULL DEFAULT '[]',
     follow_up_json TEXT NOT NULL DEFAULT '{}',
     missing_warnings_json TEXT NOT NULL DEFAULT '[]',
+    issues_json TEXT NOT NULL DEFAULT '[]',
+    metadata_snapshot_json TEXT NOT NULL DEFAULT '{}',
     requires_review INTEGER NOT NULL DEFAULT 1,
     reviewed_approved INTEGER NOT NULL DEFAULT 0,
     ai_model TEXT NOT NULL DEFAULT '',
@@ -97,6 +99,7 @@ db.exec(`
     body TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'sent',
     gmail_message_id TEXT,
+    error_message TEXT,
     sent_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -130,3 +133,20 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_decisions_meeting_id ON decisions(meeting_id);
   CREATE INDEX IF NOT EXISTS idx_participants_meeting_id ON participants(meeting_id);
 `);
+
+// Safe additive migration for existing SQLite databases
+const meetingColumns = db.prepare(`PRAGMA table_info(meetings)`).all() as Array<{ name: string }>;
+const colNames = new Set(meetingColumns.map((c) => c.name));
+if (!colNames.has('issues_json')) {
+  db.exec(`ALTER TABLE meetings ADD COLUMN issues_json TEXT NOT NULL DEFAULT '[]'`);
+}
+if (!colNames.has('metadata_snapshot_json')) {
+  db.exec(`ALTER TABLE meetings ADD COLUMN metadata_snapshot_json TEXT NOT NULL DEFAULT '{}'`);
+}
+
+const emailColumns = db.prepare(`PRAGMA table_info(email_recaps)`).all() as Array<{ name: string }>;
+const emailColNames = new Set(emailColumns.map((c) => c.name));
+if (!emailColNames.has('error_message')) {
+  db.exec(`ALTER TABLE email_recaps ADD COLUMN error_message TEXT`);
+}
+

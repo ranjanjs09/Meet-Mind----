@@ -3,33 +3,65 @@ import { z } from 'zod';
 
 export const ActionItemSchema = z.object({
   task: z.string().min(1),
-  owner: z.string().nullable(),
-  deadline: z.string().nullable(),
-  priority: z.enum(['High', 'Medium', 'Low']),
-  status: z.enum(['Pending', 'Completed']).default('Pending'),
-  confidence: z.number().min(0).max(1),
+  owner: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
+  deadline: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
+  priority: z.enum(['High', 'Medium', 'Low']).catch('Medium'),
+  status: z.enum(['Pending', 'Completed']).catch('Pending'),
+  confidence: z.number().min(0).max(1).catch(0.8),
 });
 
 export const DecisionSchema = z.object({
   description: z.string().min(1),
-  rationale: z.string().nullable().default(null),
+  rationale: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
 });
 
 export const ParticipantDetailSchema = z.object({
   name: z.string().min(1),
-  responsibilities: z.string().default(''),
+  responsibilities: z.string().optional().default(''),
 });
 
 export const FollowUpSchema = z.object({
-  required: z.boolean(),
-  meeting_title: z.string().nullable(),
-  date: z.string().nullable(),
-  time: z.string().nullable(),
-  unresolved_topics: z.array(z.string()).default([]),
+  required: z.boolean().catch(false),
+  meeting_title: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
+  date: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
+  time: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
+  unresolved_topics: z.array(z.string()).optional().default([]),
 });
+
+export const IssueFieldSchema = z.enum([
+  'title',
+  'meeting_date',
+  'participants',
+  'follow_up_title',
+  'follow_up_date',
+  'follow_up_time',
+  'action_item',
+  'other',
+]);
+
+export const ConflictIssueRawSchema = z.object({
+  field: IssueFieldSchema,
+  issue_description: z.string().min(1),
+  metadata_value: z.string().nullable(),
+  transcript_value: z.string().nullable(),
+  recommended_resolution: z.string().min(1),
+});
+
+export interface ReconciledIssue {
+  id: string;
+  field: z.infer<typeof IssueFieldSchema>;
+  issue_description: string;
+  metadata_value: string | null;
+  transcript_value: string | null;
+  recommended_resolution: string;
+  selected_source: 'metadata' | 'transcript' | 'custom' | null;
+  resolved_value: string | null;
+  approval_status: 'pending' | 'approved' | 'rejected';
+}
 
 export const MeetingAnalysisSchema = z.object({
   meeting_title: z.string().min(1),
+  detected_transcript_date: z.string().nullable().default(null),
   summary: z.string().min(1),
   key_topics: z.array(z.string()).default([]),
   important_discussions: z.array(z.string()).default([]),
@@ -39,6 +71,7 @@ export const MeetingAnalysisSchema = z.object({
   participants: z.array(z.string()).default([]),
   participant_details: z.array(ParticipantDetailSchema).default([]),
   follow_up: FollowUpSchema,
+  conflict_issues: z.array(ConflictIssueRawSchema).default([]),
   requires_review: z.boolean(),
   missing_info_warnings: z.array(z.string()).default([]),
 });
@@ -64,13 +97,21 @@ function parseUpstreamAiError(err: unknown): {
   isTransient: boolean;
   isTimeout: boolean;
 } {
+  if (err instanceof z.ZodError) {
+    return {
+      statusCode: 502,
+      message: 'AI model returned an incomplete JSON structure. Please try again or switch extraction engine.',
+      isTransient: true,
+      isTimeout: false,
+    };
+  }
   const rawMessage = err instanceof Error ? err.message : String(err ?? 'AI analysis failed.');
   let statusCode =
     typeof (err as { status?: number })?.status === 'number'
       ? (err as { status: number }).status
       : typeof (err as { statusCode?: number })?.statusCode === 'number'
         ? (err as { statusCode: number }).statusCode
-        : 500;
+        : 502;
   let cleanMessage = rawMessage;
 
   // Extract nested JSON payloads like {"error":{"code":503,"message":"...","status":"UNAVAILABLE"}}
@@ -188,16 +229,20 @@ function buildAnalysisPrompt(params: {
   description: string;
   transcript: string;
 }): string {
-  return `You are MeetMind, a precision AI Meeting Intelligence Engine.
-Analyze the following meeting transcript and metadata, and return ONLY valid structured JSON matching the exact schema required.
+  return `You are MeetMind, an AI Meeting Intelligence & Reconciliation Assistant.
+Analyze the following meeting transcript and compare it against the provided MEETING METADATA. Return ONLY valid structured JSON matching the exact schema required.
 
-CRITICAL GROUNDING RULES:
-1. NEVER invent, guess, or fabricate task owners, deadlines, decisions, or follow-up dates/times.
-2. If an action item's owner is NOT explicitly named in the transcript or metadata, set "owner": null.
-3. If a deadline is NOT explicitly stated or reliably determinable relative to Meeting Date (${params.meetingDate}), set "deadline": null. Only output YYYY-MM-DD dates when reliably known.
-4. For every decision, include the rationale ONLY if stated in the discussion; otherwise set "rationale": null.
-5. Set "confidence" on each action item between 0.0 and 1.0 based on how explicit the task, owner, and deadline are.
-6. If any action item has a null owner, null deadline, low confidence (< 0.75), or if follow-up date/time is missing/ambiguous when a follow-up is discussed, set "requires_review": true and add clear plain-English explanations to "missing_info_warnings".
+CRITICAL GROUNDING & RECONCILIATION RULES:
+1. NEVER invent, guess, or fabricate task owners, deadlines, decisions, dates, or follow-up times.
+2. Compare MEETING METADATA (Title Hint, Meeting Date, Participants Hint) directly against the TRANSCRIPT:
+   - If the transcript indicates a different meeting title/topic than Title Hint, set "meeting_title" to the transcript's title and add a "conflict_issues" entry with field="title", metadata_value="${params.title || 'Not specified'}", transcript_value="<transcript title>", and a clear recommended_resolution.
+   - If the transcript explicitly states a meeting date that differs from Meeting Date (${params.meetingDate}), set "detected_transcript_date" to that YYYY-MM-DD date and add a "conflict_issues" entry with field="meeting_date". Otherwise set "detected_transcript_date": null.
+   - If participant names in Participants Hint differ from, conflict with, or miss speakers in the transcript, add a "conflict_issues" entry with field="participants" showing both metadata_value and transcript_value.
+3. Identify missing or ambiguous follow-up information:
+   - If a follow-up is discussed ("follow_up.required": true) and its meeting_title, date, or time is missing or ambiguous, leave that field null and add a "conflict_issues" entry (field="follow_up_title", "follow_up_date", or "follow_up_time").
+4. If an action item's owner is NOT explicitly named, set "owner": null. If a deadline is NOT explicitly stated or reliably determinable relative to Meeting Date (${params.meetingDate}), set "deadline": null.
+5. Set "confidence" on each action item between 0.0 and 1.0.
+6. Set "requires_review": true whenever ANY conflict_issues exist, any action item is missing owner/deadline or has confidence < 0.75, or follow-up details are incomplete.
 7. Preserve the true meaning of all discussions without exaggeration.
 
 MEETING METADATA:
@@ -231,6 +276,7 @@ async function resolveGroqModel(apiKey: string): Promise<string> {
 
   const modelsRes = await fetch('https://api.groq.com/openai/v1/models', {
     headers: { Authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(5000),
   });
 
   if (!modelsRes.ok) {
@@ -272,7 +318,10 @@ function extractJsonString(raw: string): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
-async function analyzeWithGroq(prompt: string): Promise<{ result: MeetingAnalysisResult; modelName: string }> {
+async function analyzeWithGroq(
+  prompt: string,
+  maxAttempts = 1
+): Promise<{ result: MeetingAnalysisResult; modelName: string }> {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey) {
     throw new AiServiceError('GROQ_API_KEY is not configured in server secrets.', 400);
@@ -281,6 +330,7 @@ async function analyzeWithGroq(prompt: string): Promise<{ result: MeetingAnalysi
   const systemInstruction = `You are a structured meeting intelligence JSON extractor. Output ONLY a JSON object with these exact keys:
 {
   "meeting_title": string,
+  "detected_transcript_date": string | null,
   "summary": string,
   "key_topics": string[],
   "important_discussions": string[],
@@ -290,6 +340,7 @@ async function analyzeWithGroq(prompt: string): Promise<{ result: MeetingAnalysi
   "participants": string[],
   "participant_details": [{ "name": string, "responsibilities": string }],
   "follow_up": { "required": boolean, "meeting_title": string | null, "date": string | null, "time": string | null, "unresolved_topics": string[] },
+  "conflict_issues": [{ "field": "title" | "meeting_date" | "participants" | "follow_up_title" | "follow_up_date" | "follow_up_time" | "action_item" | "other", "issue_description": string, "metadata_value": string | null, "transcript_value": string | null, "recommended_resolution": string }],
   "requires_review": boolean,
   "missing_info_warnings": string[]
 }`;
@@ -304,6 +355,7 @@ async function analyzeWithGroq(prompt: string): Promise<{ result: MeetingAnalysi
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
+        signal: AbortSignal.timeout(10000),
         body: JSON.stringify({
           model: modelId,
           temperature: 0.1,
@@ -335,7 +387,7 @@ async function analyzeWithGroq(prompt: string): Promise<{ result: MeetingAnalysi
 
       const parsed = MeetingAnalysisSchema.parse(JSON.parse(extractJsonString(content)));
       return { result: parsed, modelName: `${modelId} (Groq)` };
-    }, 'Groq');
+    }, 'Groq', maxAttempts);
   } catch (err) {
     const info = parseUpstreamAiError(err);
     throw new AiServiceError(info.message, info.statusCode);
@@ -355,7 +407,7 @@ async function analyzeWithGeminiModel(
 
   let response;
   try {
-    timer = setTimeout(() => controller.abort(), 20000);
+    timer = setTimeout(() => controller.abort(), 14000);
     response = await Promise.race([
       ai.models.generateContent({
         model: modelId,
@@ -370,6 +422,7 @@ async function analyzeWithGeminiModel(
         type: Type.OBJECT,
         properties: {
           meeting_title: { type: Type.STRING },
+          detected_transcript_date: { type: Type.STRING, nullable: true },
           summary: { type: Type.STRING },
           key_topics: { type: Type.ARRAY, items: { type: Type.STRING } },
           important_discussions: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -423,6 +476,32 @@ async function analyzeWithGeminiModel(
             },
             required: ['required', 'unresolved_topics'],
           },
+          conflict_issues: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                field: {
+                  type: Type.STRING,
+                  enum: [
+                    'title',
+                    'meeting_date',
+                    'participants',
+                    'follow_up_title',
+                    'follow_up_date',
+                    'follow_up_time',
+                    'action_item',
+                    'other',
+                  ],
+                },
+                issue_description: { type: Type.STRING },
+                metadata_value: { type: Type.STRING, nullable: true },
+                transcript_value: { type: Type.STRING, nullable: true },
+                recommended_resolution: { type: Type.STRING },
+              },
+              required: ['field', 'issue_description', 'recommended_resolution'],
+            },
+          },
           requires_review: { type: Type.BOOLEAN },
           missing_info_warnings: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
@@ -437,6 +516,7 @@ async function analyzeWithGeminiModel(
           'participants',
           'participant_details',
           'follow_up',
+          'conflict_issues',
           'requires_review',
           'missing_info_warnings',
         ],
@@ -446,7 +526,7 @@ async function analyzeWithGeminiModel(
       new Promise<never>((_, reject) => {
         raceTimer = setTimeout(
           () => reject(new AiServiceError(`${modelLabel} request timed out.`, 504)),
-          20000
+          14000
         );
       }),
     ]);
@@ -473,7 +553,7 @@ async function analyzeWithGemini(prompt: string): Promise<{ result: MeetingAnaly
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 20000,
+      timeout: 14000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -481,7 +561,7 @@ async function analyzeWithGemini(prompt: string): Promise<{ result: MeetingAnaly
   });
 
   const geminiCandidates: Array<{ id: string; label: string; attempts: number; lowThinking: boolean }> = [
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', attempts: 2, lowThinking: true },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', attempts: 1, lowThinking: true },
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', attempts: 2, lowThinking: false },
   ];
 
@@ -537,17 +617,17 @@ export async function runMeetingIntelligence(params: {
     if (!hasGroq) {
       throw new AiServiceError('GROQ_API_KEY is not configured in server secrets.', 400);
     }
-    return analyzeWithGroq(prompt);
+    return analyzeWithGroq(prompt, 2);
   }
 
   if (params.preferredEngine === 'gemini') {
     return analyzeWithGemini(prompt);
   }
 
-  // Auto: Prefer Groq if configured, otherwise Gemini; if Groq fails and Gemini is available, fall back to Gemini
+  // Auto: Prefer Groq if configured (single fast attempt), falling back immediately to Gemini if unavailable
   if (hasGroq) {
     try {
-      return await analyzeWithGroq(prompt);
+      return await analyzeWithGroq(prompt, 1);
     } catch (err) {
       if (hasGemini) {
         return analyzeWithGemini(prompt);
@@ -558,3 +638,228 @@ export async function runMeetingIntelligence(params: {
 
   return analyzeWithGemini(prompt);
 }
+
+function normalizeComparable(val: string | null | undefined): string {
+  return (val ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function buildReconciledIssues(
+  metadata: {
+    title: string;
+    meetingDate: string;
+    participants: string[];
+  },
+  result: MeetingAnalysisResult
+): ReconciledIssue[] {
+  const issues: ReconciledIssue[] = [];
+  const aiIssues = result.conflict_issues ?? [];
+
+  const metaTitle = metadata.title.trim();
+  const transcriptTitle = result.meeting_title.trim();
+  const aiTitleIssue = aiIssues.find((i) => i.field === 'title');
+  if (
+    (metaTitle && transcriptTitle && normalizeComparable(metaTitle) !== normalizeComparable(transcriptTitle)) ||
+    (aiTitleIssue &&
+      normalizeComparable(aiTitleIssue.metadata_value || metaTitle) !==
+        normalizeComparable(aiTitleIssue.transcript_value || transcriptTitle))
+  ) {
+    issues.push({
+      id: 'issue-title',
+      field: 'title',
+      issue_description:
+        aiTitleIssue?.issue_description ||
+        'Meeting title in upload metadata differs from the title discussed in the transcript.',
+      metadata_value: metaTitle || aiTitleIssue?.metadata_value || null,
+      transcript_value: transcriptTitle || aiTitleIssue?.transcript_value || null,
+      recommended_resolution:
+        aiTitleIssue?.recommended_resolution ||
+        `Confirm whether to keep metadata title "${metaTitle}" or adopt transcript title "${transcriptTitle}".`,
+      selected_source: null,
+      resolved_value: null,
+      approval_status: 'pending',
+    });
+  }
+
+  const metaDate = metadata.meetingDate.trim();
+  const transcriptDate = result.detected_transcript_date?.trim() || null;
+  const aiDateIssue = aiIssues.find((i) => i.field === 'meeting_date');
+  const effectiveTranscriptDate = transcriptDate || aiDateIssue?.transcript_value?.trim() || null;
+  if (
+    effectiveTranscriptDate &&
+    normalizeComparable(metaDate) !== normalizeComparable(effectiveTranscriptDate)
+  ) {
+    issues.push({
+      id: 'issue-meeting-date',
+      field: 'meeting_date',
+      issue_description:
+        aiDateIssue?.issue_description ||
+        'Meeting date in metadata conflicts with the date mentioned inside the transcript.',
+      metadata_value: metaDate || null,
+      transcript_value: effectiveTranscriptDate,
+      recommended_resolution:
+        aiDateIssue?.recommended_resolution ||
+        `Verify the actual meeting date (${metaDate} vs ${effectiveTranscriptDate}) before archiving or sending recaps.`,
+      selected_source: null,
+      resolved_value: null,
+      approval_status: 'pending',
+    });
+  }
+
+  const metaParticipants = metadata.participants.map((p) => p.trim()).filter(Boolean);
+  const transcriptParticipants = result.participants.map((p) => p.trim()).filter(Boolean);
+  const aiParticipantIssue = aiIssues.find((i) => i.field === 'participants');
+  if (metaParticipants.length > 0) {
+    const metaSet = new Set(metaParticipants.map((p) => normalizeComparable(p)));
+    const transSet = new Set(transcriptParticipants.map((p) => normalizeComparable(p)));
+    const setsEqual =
+      metaSet.size === transSet.size && [...metaSet].every((item) => transSet.has(item));
+
+    if (!setsEqual || aiParticipantIssue) {
+      const mergedParticipants = Array.from(
+        new Map(
+          [...metaParticipants, ...transcriptParticipants].map((name) => [
+            normalizeComparable(name),
+            name,
+          ])
+        ).values()
+      ).join(', ');
+      issues.push({
+        id: 'issue-participants',
+        field: 'participants',
+        issue_description:
+          aiParticipantIssue?.issue_description ||
+          'Participant list in metadata does not match the speakers/participants identified in the transcript.',
+        metadata_value: metaParticipants.join(', '),
+        transcript_value: transcriptParticipants.length > 0 ? transcriptParticipants.join(', ') : null,
+        recommended_resolution:
+          aiParticipantIssue?.recommended_resolution ||
+          `Reconcile participant names (e.g., combined list: ${mergedParticipants || metaParticipants.join(', ')}).`,
+        selected_source: null,
+        resolved_value: null,
+        approval_status: 'pending',
+      });
+    }
+  } else if (transcriptParticipants.length === 0) {
+    issues.push({
+      id: 'issue-participants-missing',
+      field: 'participants',
+      issue_description: 'No participants were provided in metadata or detected in the transcript.',
+      metadata_value: null,
+      transcript_value: null,
+      recommended_resolution: 'Manually enter the attending participant names for this meeting record.',
+      selected_source: null,
+      resolved_value: null,
+      approval_status: 'pending',
+    });
+  }
+
+  if (result.follow_up?.required) {
+    if (!result.follow_up.meeting_title?.trim()) {
+      const aiFuTitle = aiIssues.find((i) => i.field === 'follow_up_title');
+      issues.push({
+        id: 'issue-followup-title',
+        field: 'follow_up_title',
+        issue_description:
+          aiFuTitle?.issue_description ||
+          'Follow-up meeting was discussed, but no follow-up meeting title was specified.',
+        metadata_value: aiFuTitle?.metadata_value ?? null,
+        transcript_value: aiFuTitle?.transcript_value ?? null,
+        recommended_resolution:
+          aiFuTitle?.recommended_resolution ||
+          `Set a follow-up title (e.g., "Follow-up: ${metaTitle || transcriptTitle}") before creating a calendar event.`,
+        selected_source: null,
+        resolved_value: null,
+        approval_status: 'pending',
+      });
+    }
+    if (!result.follow_up.date?.trim()) {
+      const aiFuDate = aiIssues.find((i) => i.field === 'follow_up_date');
+      issues.push({
+        id: 'issue-followup-date',
+        field: 'follow_up_date',
+        issue_description:
+          aiFuDate?.issue_description ||
+          'Follow-up meeting is required, but a confirmed follow-up date is missing or ambiguous.',
+        metadata_value: aiFuDate?.metadata_value ?? null,
+        transcript_value: aiFuDate?.transcript_value ?? null,
+        recommended_resolution:
+          aiFuDate?.recommended_resolution ||
+          'Confirm a specific YYYY-MM-DD follow-up date manually before scheduling.',
+        selected_source: null,
+        resolved_value: null,
+        approval_status: 'pending',
+      });
+    }
+    if (!result.follow_up.time?.trim()) {
+      const aiFuTime = aiIssues.find((i) => i.field === 'follow_up_time');
+      issues.push({
+        id: 'issue-followup-time',
+        field: 'follow_up_time',
+        issue_description:
+          aiFuTime?.issue_description ||
+          'Follow-up meeting is required, but a specific start time was not stated in the transcript.',
+        metadata_value: aiFuTime?.metadata_value ?? null,
+        transcript_value: aiFuTime?.transcript_value ?? null,
+        recommended_resolution:
+          aiFuTime?.recommended_resolution ||
+          'Enter a confirmed HH:MM start time manually before creating a Google Calendar invite.',
+        selected_source: null,
+        resolved_value: null,
+        approval_status: 'pending',
+      });
+    }
+  }
+
+  for (const aiOther of aiIssues) {
+    if (aiOther.field === 'action_item' || aiOther.field === 'other') {
+      issues.push({
+        id: `issue-ai-${issues.length + 1}`,
+        field: aiOther.field,
+        issue_description: aiOther.issue_description,
+        metadata_value: aiOther.metadata_value,
+        transcript_value: aiOther.transcript_value,
+        recommended_resolution: aiOther.recommended_resolution,
+        selected_source: null,
+        resolved_value: null,
+        approval_status: 'pending',
+      });
+    }
+  }
+
+  // Ensure missing owner/deadline or low confidence action items are represented cleanly
+  result.action_items.forEach((item, idx) => {
+    const missingOwner = !item.owner?.trim();
+    const missingDeadline = !item.deadline?.trim();
+    const lowConfidence = item.confidence < 0.75;
+    if (missingOwner || missingDeadline || lowConfidence) {
+      const alreadyMentioned = issues.some(
+        (existing) =>
+          existing.field === 'action_item' &&
+          normalizeComparable(existing.issue_description).includes(
+            normalizeComparable(item.task).slice(0, 24)
+          )
+      );
+      if (!alreadyMentioned) {
+        const gaps: string[] = [];
+        if (missingOwner) gaps.push('owner');
+        if (missingDeadline) gaps.push('deadline');
+        if (lowConfidence) gaps.push(`low confidence (${Math.round(item.confidence * 100)}%)`);
+        issues.push({
+          id: `issue-task-${idx + 1}`,
+          field: 'action_item',
+          issue_description: `Action item "${item.task}" has missing/ambiguous details: ${gaps.join(', ')}.`,
+          metadata_value: null,
+          transcript_value: `Owner: ${item.owner ?? 'Unassigned'}, Deadline: ${item.deadline ?? 'Not stated'}`,
+          recommended_resolution:
+            'Assign a verified owner and deadline in the Action Items table below before approving.',
+          selected_source: null,
+          resolved_value: null,
+          approval_status: 'pending',
+        });
+      }
+    }
+  });
+
+  return issues;
+}
+

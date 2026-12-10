@@ -62,6 +62,9 @@ export const NewMeetingPage: React.FC<NewMeetingPageProps> = ({
         }
       }
     };
+    reader.onerror = () => {
+      setError('Could not read the selected file from disk. Please try selecting it again or paste the transcript text.');
+    };
     reader.readAsText(file);
   };
 
@@ -95,7 +98,35 @@ export const NewMeetingPage: React.FC<NewMeetingPageProps> = ({
       setUploadPercent(25);
 
       let uploadedMeeting: Meeting;
-      if (selectedFile) {
+      let effectiveTranscript = transcript.trim();
+      const detectedSourceType: 'paste' | 'txt' | 'vtt' = selectedFile
+        ? selectedFile.name.toLowerCase().endsWith('.vtt')
+          ? 'vtt'
+          : 'txt'
+        : 'paste';
+
+      if (selectedFile && effectiveTranscript.length < 20) {
+        try {
+          effectiveTranscript = (await selectedFile.text()).trim();
+        } catch {
+          // Fall back to multipart FormData below if browser blocks direct .text()
+        }
+      }
+
+      if (effectiveTranscript.length >= 20) {
+        const uploadRes = await apiRequest<{ meeting: Meeting }>('/api/meetings/upload', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: title.trim(),
+            meeting_date: meetingDate,
+            participants: participants.trim(),
+            description: description.trim(),
+            transcript: effectiveTranscript,
+            source_type: detectedSourceType,
+          }),
+        });
+        uploadedMeeting = uploadRes.meeting;
+      } else if (selectedFile) {
         const formData = new FormData();
         formData.append('file', selectedFile);
         formData.append('title', title.trim());
@@ -109,17 +140,7 @@ export const NewMeetingPage: React.FC<NewMeetingPageProps> = ({
         });
         uploadedMeeting = uploadData.meeting;
       } else {
-        const uploadRes = await apiRequest<{ meeting: Meeting }>('/api/meetings/upload', {
-          method: 'POST',
-          body: JSON.stringify({
-            title: title.trim(),
-            meeting_date: meetingDate,
-            participants: participants.trim(),
-            description: description.trim(),
-            transcript: transcript.trim(),
-          }),
-        });
-        uploadedMeeting = uploadRes.meeting;
+        throw new Error('Please provide a meeting transcript (at least 20 characters).');
       }
 
       setUploadPercent(60);

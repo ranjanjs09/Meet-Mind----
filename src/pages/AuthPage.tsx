@@ -12,13 +12,17 @@ import {
 } from 'lucide-react';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { apiRequest, setSessionToken } from '../lib/api';
-import { googleSignIn } from '../lib/firebase';
+import { googleSignIn, setGoogleTokenScopes } from '../lib/firebase';
 import type { User } from '../types';
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
 interface AuthPageProps {
-  onAuthenticated: (user: User, googleEmail?: string | null) => void;
+  onAuthenticated: (
+    user: User,
+    googleEmail?: string | null,
+    scopes?: { hasGmailSend: boolean; hasCalendarEvents: boolean }
+  ) => void;
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({ onAuthenticated }) => {
@@ -105,12 +109,20 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthenticated }) => {
     setLoading(true);
     try {
       const { user: gUser, accessToken } = await googleSignIn();
-      const res = await apiRequest<{ token: string; user: User }>('/api/auth/google', {
+      const res = await apiRequest<{
+        token: string;
+        user: User;
+        has_gmail_send?: boolean;
+        has_calendar_events?: boolean;
+      }>('/api/auth/google', {
         method: 'POST',
         body: JSON.stringify({ accessToken }),
       });
+      const hasGmailSend = res.has_gmail_send ?? true;
+      const hasCalendarEvents = res.has_calendar_events ?? true;
+      setGoogleTokenScopes(hasGmailSend, hasCalendarEvents);
       setSessionToken(res.token);
-      onAuthenticated(res.user, gUser.email);
+      onAuthenticated(res.user, gUser.email, { hasGmailSend, hasCalendarEvents });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.');
     } finally {

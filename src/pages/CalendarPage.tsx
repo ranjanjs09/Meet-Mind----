@@ -17,7 +17,8 @@ interface CalendarPageProps {
   meetings: Meeting[];
   initialMeetingId?: number | null;
   googleConnectedEmail: string | null;
-  onConnectGoogle: () => Promise<void>;
+  hasCalendarPermission?: boolean;
+  onConnectGoogle: (forceConsent?: boolean) => Promise<void>;
   onGoogleTokenExpired: () => void;
   onOpenReview: (meeting: Meeting) => void;
   onRefreshDashboard: () => Promise<void>;
@@ -27,6 +28,7 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({
   meetings,
   initialMeetingId,
   googleConnectedEmail,
+  hasCalendarPermission = true,
   onConnectGoogle,
   onGoogleTokenExpired,
   onOpenReview,
@@ -198,11 +200,33 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({
         </div>
 
         <div className="shrink-0">
-          {googleConnectedEmail ? (
+          {googleConnectedEmail && hasCalendarPermission ? (
             <div className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-800">
               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
               <span>Calendar Connected ({googleConnectedEmail})</span>
             </div>
+          ) : googleConnectedEmail && !hasCalendarPermission ? (
+            <button
+              type="button"
+              disabled={connectingGoogle}
+              onClick={async () => {
+                setConnectingGoogle(true);
+                setError(null);
+                try {
+                  await onConnectGoogle(true);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Could not connect Google Calendar.');
+                } finally {
+                  setConnectingGoogle(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-600" />
+              <span>
+                {connectingGoogle ? 'Connecting...' : 'Grant Calendar Permission'}
+              </span>
+            </button>
           ) : (
             <GoogleSignInButton
               disabled={connectingGoogle}
@@ -211,7 +235,7 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({
                 setConnectingGoogle(true);
                 setError(null);
                 try {
-                  await onConnectGoogle();
+                  await onConnectGoogle(true);
                 } catch (err) {
                   setError(err instanceof Error ? err.message : 'Could not connect Google Calendar.');
                 } finally {

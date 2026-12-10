@@ -7,6 +7,7 @@ import {
   googleDisconnect,
   googleSignIn,
   initGoogleAuth,
+  setGoogleTokenScopes,
 } from './lib/firebase';
 import { ActionItemsPage } from './pages/ActionItemsPage';
 import { AiReviewPage } from './pages/AiReviewPage';
@@ -32,6 +33,8 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [googleConnectedEmail, setGoogleConnectedEmail] = useState<string | null>(null);
+  const [hasGmailPermission, setHasGmailPermission] = useState<boolean>(false);
+  const [hasCalendarPermission, setHasCalendarPermission] = useState<boolean>(false);
   const [aiEngines, setAiEngines] = useState<AiEngineStatus>({
     groq_configured: false,
     gemini_configured: true,
@@ -53,6 +56,8 @@ export default function App() {
       },
       () => {
         setGoogleConnectedEmail(null);
+        setHasGmailPermission(false);
+        setHasCalendarPermission(false);
       }
     );
     return () => unsub();
@@ -116,9 +121,33 @@ export default function App() {
     setActiveView('meetings');
   };
 
-  const handleConnectGoogle = async () => {
-    const { user: gUser } = await googleSignIn();
+  const handleConnectGoogle = async (forceConsent = true) => {
+    const { user: gUser } = await googleSignIn(forceConsent);
     setGoogleConnectedEmail(gUser.email);
+
+    let gmailOk = true;
+    let calOk = true;
+    try {
+      const scopeRes = await apiRequest<{
+        valid: boolean;
+        has_gmail_send: boolean;
+        has_calendar_events: boolean;
+      }>('/api/integrations/verify-google-token', {
+        method: 'POST',
+        includeGoogleToken: true,
+      });
+      if (scopeRes.valid) {
+        gmailOk = scopeRes.has_gmail_send;
+        calOk = scopeRes.has_calendar_events;
+      }
+    } catch {
+      // Keep default optimistic scope flags if tokeninfo lookup transiently fails
+    }
+
+    setGoogleTokenScopes(gmailOk, calOk);
+    setHasGmailPermission(gmailOk);
+    setHasCalendarPermission(calOk);
+
     await apiRequest('/api/integrations/google-status', {
       method: 'POST',
       body: JSON.stringify({
@@ -131,6 +160,8 @@ export default function App() {
   const handleDisconnectGoogle = async () => {
     await googleDisconnect();
     setGoogleConnectedEmail(null);
+    setHasGmailPermission(false);
+    setHasCalendarPermission(false);
     await apiRequest('/api/integrations/google-status', {
       method: 'POST',
       body: JSON.stringify({
@@ -143,6 +174,8 @@ export default function App() {
   const handleGoogleTokenExpired = () => {
     clearGoogleToken();
     setGoogleConnectedEmail(null);
+    setHasGmailPermission(false);
+    setHasCalendarPermission(false);
   };
 
   const handleLogout = async () => {
@@ -155,6 +188,8 @@ export default function App() {
     setSessionToken(null);
     setUser(null);
     setGoogleConnectedEmail(null);
+    setHasGmailPermission(false);
+    setHasCalendarPermission(false);
     setAnalytics(null);
     setMeetings([]);
     setTasks([]);
@@ -164,9 +199,14 @@ export default function App() {
   if (!user) {
     return (
       <AuthPage
-        onAuthenticated={(loggedInUser, gEmail) => {
+        onAuthenticated={(loggedInUser, gEmail, scopes) => {
           setUser(loggedInUser);
-          setGoogleConnectedEmail(gEmail || getConnectedGoogleEmail());
+          const connectedEmail = gEmail || getConnectedGoogleEmail();
+          setGoogleConnectedEmail(connectedEmail);
+          if (connectedEmail) {
+            setHasGmailPermission(scopes?.hasGmailSend ?? true);
+            setHasCalendarPermission(scopes?.hasCalendarEvents ?? true);
+          }
           setActiveView('dashboard');
         }}
       />
@@ -242,7 +282,9 @@ export default function App() {
         <EmailRecapsPage
           meetings={meetings}
           initialMeetingId={workflowMeetingId}
+          userEmail={user.email}
           googleConnectedEmail={googleConnectedEmail}
+          hasGmailPermission={hasGmailPermission}
           onConnectGoogle={handleConnectGoogle}
           onGoogleTokenExpired={handleGoogleTokenExpired}
           onOpenReview={handleOpenReview}
@@ -254,6 +296,7 @@ export default function App() {
           meetings={meetings}
           initialMeetingId={workflowMeetingId}
           googleConnectedEmail={googleConnectedEmail}
+          hasCalendarPermission={hasCalendarPermission}
           onConnectGoogle={handleConnectGoogle}
           onGoogleTokenExpired={handleGoogleTokenExpired}
           onOpenReview={handleOpenReview}

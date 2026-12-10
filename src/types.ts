@@ -58,6 +58,28 @@ export interface FollowUp {
   unresolved_topics: string[];
 }
 
+export type IssueField =
+  | 'title'
+  | 'meeting_date'
+  | 'participants'
+  | 'follow_up_title'
+  | 'follow_up_date'
+  | 'follow_up_time'
+  | 'action_item'
+  | 'other';
+
+export interface MeetingIssue {
+  id: string;
+  field: IssueField;
+  issue_description: string;
+  metadata_value: string | null;
+  transcript_value: string | null;
+  recommended_resolution: string;
+  selected_source: 'metadata' | 'transcript' | 'custom' | null;
+  resolved_value: string | null;
+  approval_status: 'pending' | 'approved' | 'rejected';
+}
+
 export interface Meeting {
   id: number;
   user_id: number;
@@ -71,6 +93,12 @@ export interface Meeting {
   important_discussions: string[];
   follow_up: FollowUp;
   missing_info_warnings: string[];
+  issues: MeetingIssue[];
+  metadata_snapshot?: {
+    title: string;
+    meeting_date: string;
+    participants: string[];
+  };
   requires_review: boolean;
   reviewed_approved: boolean;
   ai_model: string;
@@ -91,6 +119,7 @@ export interface EmailRecapLog {
   body: string;
   status: string;
   gmail_message_id: string | null;
+  error_message?: string | null;
   sent_at: string;
 }
 

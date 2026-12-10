@@ -15,7 +15,14 @@ import {
   type AuthRequest,
 } from './server/auth.ts';
 import { db } from './server/db.ts';
-import { AiServiceError, parseVttTranscript, runMeetingIntelligence } from './server/ai.ts';
+import {
+  AiServiceError,
+  buildReconciledIssues,
+  IssueFieldSchema,
+  parseVttTranscript,
+  runMeetingIntelligence,
+  type ReconciledIssue,
+} from './server/ai.ts';
 
 dotenv.config();
 
@@ -53,6 +60,37 @@ async function safeParseResponseJson<T>(response: globalThis.Response): Promise<
     return JSON.parse(raw) as T;
   } catch {
     return null;
+  }
+}
+
+async function inspectGoogleTokenScopes(accessToken: string): Promise<{
+  scopes: string[];
+  hasGmailSend: boolean;
+  hasCalendarEvents: boolean;
+}> {
+  try {
+    const url = new URL('https://oauth2.googleapis.com/tokeninfo');
+    url.searchParams.set('access_token', accessToken);
+    const infoRes = await fetch(url.toString());
+    if (!infoRes.ok) {
+      return { scopes: [], hasGmailSend: false, hasCalendarEvents: false };
+    }
+    const infoJson = await safeParseResponseJson<{ scope?: string }>(infoRes);
+    const scopes = (infoJson?.scope || '')
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const hasGmailSend =
+      scopes.includes('https://www.googleapis.com/auth/gmail.send') ||
+      scopes.includes('https://mail.google.com/') ||
+      scopes.includes('https://www.googleapis.com/auth/gmail.compose') ||
+      scopes.includes('https://www.googleapis.com/auth/gmail.modify');
+    const hasCalendarEvents =
+      scopes.includes('https://www.googleapis.com/auth/calendar.events') ||
+      scopes.includes('https://www.googleapis.com/auth/calendar');
+    return { scopes, hasGmailSend, hasCalendarEvents };
+  } catch {
+    return { scopes: [], hasGmailSend: false, hasCalendarEvents: false };
   }
 }
 
@@ -96,6 +134,16 @@ function hydrateMeeting(row: Record<string, unknown>) {
       unresolved_topics: [],
     }),
     missing_info_warnings: safeJsonParse<string[]>(row.missing_warnings_json as string, []),
+    issues: safeJsonParse<ReconciledIssue[]>(row.issues_json as string, []),
+    metadata_snapshot: safeJsonParse<{
+      title: string;
+      meeting_date: string;
+      participants: string[];
+    }>(row.metadata_snapshot_json as string, {
+      title: String(row.title),
+      meeting_date: String(row.meeting_date),
+      participants: participants.map((p) => String((p as { name?: string }).name ?? '')).filter(Boolean),
+    }),
     requires_review: Boolean(row.requires_review),
     reviewed_approved: Boolean(row.reviewed_approved),
     ai_model: String(row.ai_model ?? ''),
@@ -270,6 +318,8 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
       userRow.avatar_url = avatarUrl;
     }
 
+    const scopeInfo = await inspectGoogleTokenScopes(accessToken);
+
     // Record Workspace integration connection metadata (never storing access tokens)
     db.prepare(
       `INSERT INTO integrations (user_id, provider, account_email, connection_status, updated_at)
@@ -278,7 +328,13 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
     ).run(userRow!.id, email);
 
     const token = createSession(userRow!.id);
-    res.json({ token, user: userRow });
+    res.json({
+      token,
+      user: userRow,
+      granted_scopes: scopeInfo.scopes,
+      has_gmail_send: scopeInfo.hasGmailSend,
+      has_calendar_events: scopeInfo.hasCalendarEvents,
+    });
   } catch (err) {
     console.error('Google auth error:', err);
     res.status(500).json({ error: 'Google sign-in failed.' });
@@ -410,7 +466,9 @@ app.post(
       const participantsInput = String(req.body.participants ?? '').trim();
 
       let rawTranscript = String(req.body.transcript ?? '').trim();
-      let sourceType: 'paste' | 'txt' | 'vtt' = 'paste';
+      const requestedSourceType = String(req.body.source_type ?? '').trim();
+      let sourceType: 'paste' | 'txt' | 'vtt' =
+        requestedSourceType === 'txt' || requestedSourceType === 'vtt' ? requestedSourceType : 'paste';
 
       if (req.file) {
         const ext = path.extname(req.file.originalname).toLowerCase();
@@ -426,9 +484,11 @@ app.post(
           sourceType = 'txt';
           rawTranscript = fileText;
         }
-      } else if (rawTranscript.startsWith('WEBVTT')) {
-        sourceType = 'vtt';
-        rawTranscript = parseVttTranscript(rawTranscript);
+      } else if (rawTranscript.startsWith('WEBVTT') || sourceType === 'vtt') {
+        if (rawTranscript.startsWith('WEBVTT')) {
+          sourceType = 'vtt';
+          rawTranscript = parseVttTranscript(rawTranscript);
+        }
       }
 
       if (!title || title.length < 2) {
@@ -441,24 +501,33 @@ app.post(
         return;
       }
 
+      const metadataParticipants = participantsInput
+        ? participantsInput
+            .split(',')
+            .map((n) => n.trim())
+            .filter(Boolean)
+        : [];
+
+      const metadataSnapshot = JSON.stringify({
+        title,
+        meeting_date: meetingDate,
+        participants: metadataParticipants,
+      });
+
       const insertResult = db
         .prepare(
-          `INSERT INTO meetings (user_id, title, description, transcript, source_type, status, meeting_date)
-           VALUES (?, ?, ?, ?, ?, 'uploaded', ?)`
+          `INSERT INTO meetings (user_id, title, description, transcript, source_type, status, meeting_date, metadata_snapshot_json)
+           VALUES (?, ?, ?, ?, ?, 'uploaded', ?, ?)`
         )
-        .run(req.user!.id, title, description, rawTranscript, sourceType, meetingDate);
+        .run(req.user!.id, title, description, rawTranscript, sourceType, meetingDate, metadataSnapshot);
 
       const meetingId = Number(insertResult.lastInsertRowid);
 
-      if (participantsInput) {
-        const names = participantsInput
-          .split(',')
-          .map((n) => n.trim())
-          .filter(Boolean);
+      if (metadataParticipants.length > 0) {
         const insertParticipant = db.prepare(
           `INSERT INTO participants (meeting_id, name, responsibilities) VALUES (?, ?, '')`
         );
-        for (const name of names) {
+        for (const name of metadataParticipants) {
           insertParticipant.run(meetingId, name);
         }
       }
@@ -497,39 +566,69 @@ app.post('/api/ai/analyze', requireAuth, async (req: AuthRequest, res: Response)
       .prepare(`SELECT name FROM participants WHERE meeting_id = ?`)
       .all(parsed.data.meeting_id) as Array<{ name: string }>;
 
+    const rawSnapshot = safeJsonParse<{
+      title?: string;
+      meeting_date?: string;
+      participants?: string[];
+    }>(meetingRow.metadata_snapshot_json as string, {});
+
+    const metaSnapshot = {
+      title: rawSnapshot.title?.trim() || String(meetingRow.title),
+      meeting_date: rawSnapshot.meeting_date?.trim() || String(meetingRow.meeting_date),
+      participants:
+        Array.isArray(rawSnapshot.participants)
+          ? rawSnapshot.participants
+          : existingParticipants.map((p) => p.name),
+    };
+
     const { result, modelName } = await runMeetingIntelligence({
-      title: String(meetingRow.title),
-      meetingDate: String(meetingRow.meeting_date),
-      participantsHint: existingParticipants.map((p) => p.name).join(', '),
+      title: metaSnapshot.title,
+      meetingDate: metaSnapshot.meeting_date,
+      participantsHint: metaSnapshot.participants.join(', '),
       description: String(meetingRow.description ?? ''),
       transcript: String(meetingRow.transcript),
       preferredEngine: parsed.data.engine ?? 'auto',
     });
 
+    const reconciledIssues = buildReconciledIssues(
+      {
+        title: metaSnapshot.title,
+        meetingDate: metaSnapshot.meeting_date,
+        participants: metaSnapshot.participants,
+      },
+      result
+    );
+
+    const hasParticipantConflict = reconciledIssues.some((issue) => issue.field === 'participants');
+    const needsReview = result.requires_review || reconciledIssues.length > 0;
+
     const tx = db.transaction(() => {
+      // Never silently overwrite conflicting title, meeting_date, or metadata participants before approval
       db.prepare(
         `UPDATE meetings
-         SET title = ?,
-             summary = ?,
+         SET summary = ?,
              key_topics_json = ?,
              highlights_json = ?,
              discussions_json = ?,
              follow_up_json = ?,
              missing_warnings_json = ?,
+             issues_json = ?,
+             metadata_snapshot_json = ?,
              requires_review = ?,
              reviewed_approved = 0,
              ai_model = ?,
              status = 'analyzed'
          WHERE id = ? AND user_id = ?`
       ).run(
-        result.meeting_title || String(meetingRow.title),
         result.summary,
         JSON.stringify(result.key_topics),
         JSON.stringify(result.key_highlights),
         JSON.stringify(result.important_discussions),
         JSON.stringify(result.follow_up),
         JSON.stringify(result.missing_info_warnings),
-        result.requires_review ? 1 : 0,
+        JSON.stringify(reconciledIssues),
+        JSON.stringify(metaSnapshot),
+        needsReview ? 1 : 0,
         modelName,
         parsed.data.meeting_id,
         req.user!.id
@@ -560,39 +659,32 @@ app.post('/api/ai/analyze', requireAuth, async (req: AuthRequest, res: Response)
         );
       }
 
-      // Merge extracted participants with any existing user-entered hints
-      const detailMap = new Map<string, string>();
-      for (const p of existingParticipants) {
-        detailMap.set(p.name.trim().toLowerCase(), '');
-      }
-      for (const pName of result.participants) {
-        if (!detailMap.has(pName.trim().toLowerCase())) {
-          detailMap.set(pName.trim().toLowerCase(), '');
+      // Only auto-populate participants when no metadata participants conflicted; otherwise preserve user metadata until approval
+      if (!hasParticipantConflict) {
+        const participantRows: Array<{ name: string; responsibilities: string }> = [];
+        const seen = new Set<string>();
+        for (const pd of result.participant_details) {
+          const key = pd.name.trim().toLowerCase();
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            participantRows.push({ name: pd.name.trim(), responsibilities: pd.responsibilities });
+          }
         }
-      }
-      const participantRows: Array<{ name: string; responsibilities: string }> = [];
-      const seen = new Set<string>();
-      for (const pd of result.participant_details) {
-        const key = pd.name.trim().toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          participantRows.push({ name: pd.name.trim(), responsibilities: pd.responsibilities });
+        for (const pName of [...metaSnapshot.participants, ...result.participants]) {
+          const key = pName.trim().toLowerCase();
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            participantRows.push({ name: pName.trim(), responsibilities: '' });
+          }
         }
-      }
-      for (const pName of [...result.participants, ...existingParticipants.map((p) => p.name)]) {
-        const key = pName.trim().toLowerCase();
-        if (key && !seen.has(key)) {
-          seen.add(key);
-          participantRows.push({ name: pName.trim(), responsibilities: '' });
-        }
-      }
 
-      db.prepare(`DELETE FROM participants WHERE meeting_id = ?`).run(parsed.data.meeting_id);
-      const insertParticipant = db.prepare(
-        `INSERT INTO participants (meeting_id, name, responsibilities) VALUES (?, ?, ?)`
-      );
-      for (const p of participantRows) {
-        insertParticipant.run(parsed.data.meeting_id, p.name, p.responsibilities);
+        db.prepare(`DELETE FROM participants WHERE meeting_id = ?`).run(parsed.data.meeting_id);
+        const insertParticipant = db.prepare(
+          `INSERT INTO participants (meeting_id, name, responsibilities) VALUES (?, ?, ?)`
+        );
+        for (const p of participantRows) {
+          insertParticipant.run(parsed.data.meeting_id, p.name, p.responsibilities);
+        }
       }
     });
 
@@ -615,9 +707,26 @@ app.post('/api/ai/analyze', requireAuth, async (req: AuthRequest, res: Response)
 });
 
 // Human-in-the-loop review & confirmation
+const ReviewIssueSchema = z.object({
+  id: z.string().min(1),
+  field: IssueFieldSchema,
+  issue_description: z.string().min(1),
+  metadata_value: z.string().nullable(),
+  transcript_value: z.string().nullable(),
+  recommended_resolution: z.string().min(1),
+  selected_source: z.enum(['metadata', 'transcript', 'custom']).nullable(),
+  resolved_value: z.string().nullable(),
+  approval_status: z.enum(['pending', 'approved', 'rejected']),
+});
+
 const ReviewSchema = z.object({
   meeting_id: z.number().int().positive(),
   title: z.string().trim().min(1),
+  meeting_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Valid YYYY-MM-DD meeting date is required')
+    .optional(),
+  participants: z.array(z.string().trim().min(1)).optional(),
   summary: z.string().trim().min(1),
   decisions: z.array(
     z.object({
@@ -648,6 +757,7 @@ const ReviewSchema = z.object({
       unresolved_topics: z.array(z.string()).default([]),
     })
     .optional(),
+  issues: z.array(ReviewIssueSchema).optional(),
 });
 
 app.post('/api/ai/review', requireAuth, (req: AuthRequest, res: Response) => {
@@ -667,23 +777,61 @@ app.post('/api/ai/review', requireAuth, (req: AuthRequest, res: Response) => {
       return;
     }
 
+    const submittedIssues = parsed.data.issues ?? safeJsonParse<ReconciledIssue[]>(meetingRow.issues_json as string, []);
+    const pendingIssues = submittedIssues.filter((issue) => issue.approval_status === 'pending');
+    if (pendingIssues.length > 0) {
+      res.status(400).json({
+        error: `Please resolve and approve or dismiss all ${pendingIssues.length} flagged conflict/missing-info issue(s) before finalizing approval.`,
+      });
+      return;
+    }
+
+    const existingParticipants = db
+      .prepare(`SELECT name, responsibilities FROM participants WHERE meeting_id = ?`)
+      .all(parsed.data.meeting_id) as Array<{ name: string; responsibilities: string }>;
+
     const tx = db.transaction(() => {
       db.prepare(
         `UPDATE meetings
          SET title = ?,
+             meeting_date = COALESCE(?, meeting_date),
              summary = ?,
              follow_up_json = COALESCE(?, follow_up_json),
+             issues_json = ?,
              requires_review = 0,
              reviewed_approved = 1,
              status = 'approved'
          WHERE id = ? AND user_id = ?`
       ).run(
         parsed.data.title,
+        parsed.data.meeting_date ?? null,
         parsed.data.summary,
         parsed.data.follow_up ? JSON.stringify(parsed.data.follow_up) : null,
+        JSON.stringify(submittedIssues),
         parsed.data.meeting_id,
         req.user!.id
       );
+
+      if (parsed.data.participants) {
+        const respLookup = new Map(
+          existingParticipants.map((p) => [p.name.trim().toLowerCase(), p.responsibilities])
+        );
+        const deduped = Array.from(
+          new Map(
+            parsed.data.participants
+              .map((n) => n.trim())
+              .filter(Boolean)
+              .map((n) => [n.toLowerCase(), n])
+          ).values()
+        );
+        db.prepare(`DELETE FROM participants WHERE meeting_id = ?`).run(parsed.data.meeting_id);
+        const insertPart = db.prepare(
+          `INSERT INTO participants (meeting_id, name, responsibilities) VALUES (?, ?, ?)`
+        );
+        for (const name of deduped) {
+          insertPart.run(parsed.data.meeting_id, name, respLookup.get(name.toLowerCase()) ?? '');
+        }
+      }
 
       db.prepare(`DELETE FROM decisions WHERE meeting_id = ?`).run(parsed.data.meeting_id);
       const insertDec = db.prepare(
@@ -1006,18 +1154,22 @@ app.post('/api/email/send', requireAuth, async (req: AuthRequest, res: Response)
       return;
     }
 
-    // Prevent CRLF header injection
+    // Prevent CRLF header injection and wrap UTF-8 body cleanly as base64 per RFC 2822
     const safeRecipients = parsed.data.recipients.map((r) => r.replace(/[\r\n]/g, '')).join(', ');
     const safeSubject = parsed.data.subject.replace(/[\r\n]/g, ' ');
     const encodedSubject = `=?UTF-8?B?${Buffer.from(safeSubject, 'utf8').toString('base64')}?=`;
+    const bodyBase64 = Buffer.from(parsed.data.body.replace(/\r?\n/g, '\r\n'), 'utf8')
+      .toString('base64')
+      .replace(/(.{76})/g, '$1\r\n');
 
     const rawMessage = [
       `To: ${safeRecipients}`,
       `Subject: ${encodedSubject}`,
       `MIME-Version: 1.0`,
       `Content-Type: text/plain; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
       ``,
-      parsed.data.body,
+      bodyBase64,
     ].join('\r\n');
 
     const base64UrlRaw = Buffer.from(rawMessage, 'utf8')
@@ -1036,22 +1188,47 @@ app.post('/api/email/send', requireAuth, async (req: AuthRequest, res: Response)
     });
 
     const gmailJson =
-      (await safeParseResponseJson<{ id?: string; error?: { message?: string } }>(gmailRes)) ?? {};
+      (await safeParseResponseJson<{
+        id?: string;
+        error?: {
+          code?: number;
+          message?: string;
+          status?: string;
+          errors?: Array<{ reason?: string; message?: string }>;
+        };
+      }>(gmailRes)) ?? {};
 
     if (!gmailRes.ok) {
+      const reason = gmailJson.error?.errors?.[0]?.reason || gmailJson.error?.status || '';
+      let friendlyError =
+        gmailJson.error?.message || 'Gmail API failed to send message. Reconnect Google Workspace and try again.';
+      if (
+        gmailRes.status === 403 &&
+        /insufficient|permission|scope/i.test(`${reason} ${friendlyError}`)
+      ) {
+        friendlyError =
+          'Your Google login does not have Gmail send permission yet. Click "Sign in with Google" above and approve the Gmail permission checkbox.';
+      } else if (gmailRes.status === 401) {
+        friendlyError =
+          'Your Google Workspace session expired. Click "Sign in with Google" above to reconnect Gmail.';
+      }
+
       db.prepare(
-        `INSERT INTO email_recaps (meeting_id, user_id, recipients_json, subject, body, status)
-         VALUES (?, ?, ?, ?, ?, 'failed')`
+        `INSERT INTO email_recaps (meeting_id, user_id, recipients_json, subject, body, status, error_message)
+         VALUES (?, ?, ?, ?, ?, 'failed', ?)`
       ).run(
         parsed.data.meeting_id,
         req.user!.id,
         JSON.stringify(parsed.data.recipients),
         safeSubject,
-        parsed.data.body
+        parsed.data.body,
+        friendlyError
       );
 
       res.status(gmailRes.status).json({
-        error: gmailJson.error?.message || 'Gmail API failed to send message. Reconnect Google Workspace and try again.',
+        error: friendlyError,
+        gmail_status: gmailRes.status,
+        gmail_reason: reason || undefined,
       });
       return;
     }
@@ -1328,6 +1505,21 @@ app.post('/api/integrations/google-status', requireAuth, (req: AuthRequest, res:
   ).run(req.user!.id, parsed.data.account_email, parsed.data.connection_status);
 
   res.json({ success: true });
+});
+
+app.post('/api/integrations/verify-google-token', requireAuth, async (req: AuthRequest, res: Response) => {
+  const googleAccessToken = req.headers['x-google-access-token'];
+  if (!googleAccessToken || typeof googleAccessToken !== 'string') {
+    res.json({ valid: false, has_gmail_send: false, has_calendar_events: false, scopes: [] });
+    return;
+  }
+  const info = await inspectGoogleTokenScopes(googleAccessToken);
+  res.json({
+    valid: info.scopes.length > 0,
+    has_gmail_send: info.hasGmailSend,
+    has_calendar_events: info.hasCalendarEvents,
+    scopes: info.scopes,
+  });
 });
 
 // ================= ANALYTICS & DASHBOARD =================

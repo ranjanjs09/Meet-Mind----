@@ -33,11 +33,35 @@ export async function apiRequest<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, {
-    ...rest,
-    headers,
-    body,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...rest,
+      headers,
+      body,
+    });
+  } catch (networkErr) {
+    // Retry once after a short pause if the dev server or proxy briefly reset the socket
+    const isNetworkTypeError = networkErr instanceof TypeError;
+    if (isNetworkTypeError && !(body instanceof FormData)) {
+      await new Promise((r) => setTimeout(r, 650));
+      try {
+        res = await fetch(path, {
+          ...rest,
+          headers,
+          body,
+        });
+      } catch {
+        throw new Error(
+          'Unable to reach the MeetMind server right now (network connection interrupted). Please try again.'
+        );
+      }
+    } else {
+      throw new Error(
+        'Unable to reach the MeetMind server right now (network connection interrupted). Please check your file or try again.'
+      );
+    }
+  }
 
   const rawText = await res.text();
   const contentType = res.headers.get('content-type') || '';
